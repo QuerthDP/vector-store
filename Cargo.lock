@@ -1272,6 +1272,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmake-package"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13cd24990b85e3c97060e03e0034a4c03266247769e573e129425404a5601639"
+dependencies = [
+ "itertools 0.14.0",
+ "once_cell",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "which",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1611,6 +1626,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38d28fb6aa7dd680b3ffd1a3e64e115c177bdba63c0ae7f9cd48129ff05c4fa0"
 dependencies = [
  "cmov",
+]
+
+[[package]]
+name = "cuvs"
+version = "26.10.0"
+source = "git+https://github.com/NVIDIA/cuvs?rev=cd4bbab12464c297292e89f5f5fbcaf7c2fbc777#cd4bbab12464c297292e89f5f5fbcaf7c2fbc777"
+dependencies = [
+ "bon",
+ "cuvs-sys",
+ "thiserror 2.0.18",
+ "tinyvec",
+]
+
+[[package]]
+name = "cuvs-sys"
+version = "26.10.0"
+source = "git+https://github.com/NVIDIA/cuvs?rev=cd4bbab12464c297292e89f5f5fbcaf7c2fbc777#cd4bbab12464c297292e89f5f5fbcaf7c2fbc777"
+dependencies = [
+ "anyhow",
+ "cmake-package",
 ]
 
 [[package]]
@@ -6478,6 +6513,7 @@ dependencies = [
  "const-hex",
  "cosine-kernels",
  "criterion",
+ "cuvs",
  "derive_more",
  "diskann",
  "diskann-inmem",
@@ -6714,6 +6750,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5f280bbb2b287bc8e7de7e3852945a0ff50d1bbcb5ed42b6c7a568c546df171"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "which"
+version = "8.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bae2f2b2b816647a1cab1acc91f5bd20812d53cb344382635ec2181940c8034f"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
