@@ -4,9 +4,12 @@
  */
 
 use crate::Duration;
+use crate::common;
 use crate::create_config_channels;
 use crate::db_basic;
+use crate::db_basic::CdcScanFn;
 use crate::db_basic::DbBasic;
+use crate::db_basic::FetchRow;
 use crate::db_basic::FetchVector;
 use crate::db_basic::Index;
 use crate::db_basic::RangeScanFn;
@@ -29,6 +32,7 @@ use scylla::cluster::metadata::NativeType;
 use scylla::routing::Token;
 use scylla::value::Counter;
 use scylla::value::CqlValue;
+use scylla_cdc::consumer::OperationType;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -45,6 +49,8 @@ use vector_store::ColumnName;
 use vector_store::Config;
 use vector_store::Connectivity;
 use vector_store::DbIndexPartitioning;
+use vector_store::DbRow;
+use vector_store::DbValue;
 use vector_store::Dimensions;
 use vector_store::DiskannBackendKind;
 use vector_store::ExpansionAdd;
@@ -61,6 +67,16 @@ use vector_store::SpaceType;
 pub(crate) fn usearch_test_config() -> Config {
     Config {
         vector_store_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn cuvs_test_config() -> Config {
+    Config {
+        vector_store_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        use_gpu: true,
+        cuvs_build_interval: Some(Duration::from_millis(500)),
         ..Default::default()
     }
 }
@@ -2473,4 +2489,126 @@ async fn empty_index_returns_empty_ann_results(#[case] config: Config) {
     assert!(primary_keys.get(&"pk".into()).unwrap().is_empty());
     assert!(distances.is_empty());
     assert!(similarity_scores.is_empty());
+}
+
+async fn setup_store_with_cdc_and_wait_for_index(
+    config: Config,
+    range_scan_fn: RangeScanFn,
+    cdc_scan_fn: CdcScanFn,
+    fetch_row: Option<mpsc::Sender<FetchRow>>,
+    expected_count: usize,
+) -> (HttpClient, impl Sized) {
+    const CDC_SAFETY_INTERVAL: Duration = Duration::from_millis(10);
+
+    let db = db_basic::new();
+    common::add_table(
+        &db,
+        ["pk".into()],
+        1,
+        [("pk".into(), NativeType::Int)],
+        ["embedding".into()],
+    );
+    let index = common::make_vs_index(
+        "ann",
+        &["pk"],
+        1,
+        "embedding",
+        DbIndexPartitioning::Global,
+        &[],
+        common::ordered_timeuuid(1),
+    );
+    let column_specs = db_basic::cdc_column_specs_vector(
+        &index.keyspace_name,
+        &index.table_name,
+        [("pk", NativeType::Int)],
+        "embedding",
+        NonZeroUsize::new(3).unwrap(),
+    );
+    db.add_index(
+        Index::new(index.clone())
+            .with_range_scan(Token::new(TOKEN_MIN), range_scan_fn)
+            .with_cdc_scan(CDC_SAFETY_INTERVAL, cdc_scan_fn, column_specs)
+            .pipe(|index| match fetch_row {
+                Some(fetch_row) => index.with_fetch_row(fetch_row),
+                None => index,
+            }),
+    )
+    .unwrap();
+
+    let config = Config {
+        cdc_safety_interval: Some(CDC_SAFETY_INTERVAL),
+        ..config
+    };
+    let (receivers, senders) = create_config_channels(config).await;
+    let (server, _mtls) = vector_store::run(db, receivers).await.unwrap();
+    let client = HttpClient::new((*server.address().await.borrow()).unwrap());
+
+    let keyspace_name = index.keyspace_name.as_ref().into();
+    let index_name = index.index_name.as_ref().into();
+    wait_for(
+        || async {
+            client
+                .index_status(&keyspace_name, &index_name)
+                .await
+                .is_ok_and(|status| {
+                    status.status == IndexStatus::Serving && status.count == expected_count
+                })
+        },
+        "Waiting for index to be serving",
+    )
+    .await;
+
+    (client, (server, senders))
+}
+
+fn range_scan_fn_three_vectors() -> RangeScanFn {
+    db_basic::range_scan_fn_vectors([
+        ([CqlValue::Int(1)], Some(vec![1., 1., 1.].into()), [], 10),
+        ([CqlValue::Int(2)], Some(vec![2., -2., 2.].into()), [], 10),
+        ([CqlValue::Int(3)], Some(vec![3., 3., 3.].into()), [], 10),
+    ])
+}
+
+#[rstest]
+#[case::usearch(usearch_test_config())]
+#[case::diskann(diskann_test_config())]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
+#[tokio::test]
+async fn cdc_insert_is_indexed(#[case] config: Config) {
+    crate::enable_tracing();
+
+    setup_store_with_cdc_and_wait_for_index(
+        config,
+        range_scan_fn_three_vectors(),
+        db_basic::cdc_scan_fn([([CqlValue::Int(4)], OperationType::RowInsert, 20)]),
+        Some(db_basic::fetch_row(|pk| match pk.get(0).unwrap() {
+            CqlValue::Int(4) => Ok(Some(DbRow {
+                columns: vec![
+                    Some(DbValue::Vector(vec![4., 4., 4.].into())),
+                    Some(DbValue::Value(CqlValue::BigInt(20))),
+                ],
+            })),
+            _ => panic!("Unexpected primary key: {pk:?}"),
+        })),
+        4,
+    )
+    .await;
+}
+
+#[rstest]
+#[case::usearch(usearch_test_config())]
+#[case::diskann(diskann_test_config())]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
+#[tokio::test]
+async fn cdc_delete_is_removed_from_the_index(#[case] config: Config) {
+    crate::enable_tracing();
+
+    setup_store_with_cdc_and_wait_for_index(
+        config,
+        range_scan_fn_three_vectors(),
+        db_basic::cdc_scan_fn([([CqlValue::Int(1)], OperationType::RowDelete, 20)]),
+        None,
+        2,
+    )
+    .await;
 }
