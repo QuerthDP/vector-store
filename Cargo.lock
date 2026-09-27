@@ -6514,6 +6514,7 @@ dependencies = [
  "cosine-kernels",
  "criterion",
  "cuvs",
+ "cuvs-sys",
  "derive_more",
  "diskann",
  "diskann-inmem",

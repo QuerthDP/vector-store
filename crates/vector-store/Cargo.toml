@@ -27,7 +27,7 @@ hotpath = ["hotpath/hotpath"]
 console = ["console-subscriber"]
 slow-test-hooks = []
 in-progress = []
-gpu = ["dep:cuvs"]
+gpu = ["dep:cuvs", "dep:cuvs-sys"]
 
 [dependencies]
 anyhow.workspace = true
@@ -43,6 +43,7 @@ const-hex.workspace = true
 console-subscriber = {workspace = true, optional = true}
 cosine-kernels.workspace = true
 cuvs = { workspace = true, optional = true }
+cuvs-sys = { workspace = true, optional = true }
 derive_more.workspace = true
 diskann.workspace = true
 diskann-vector.workspace = true
