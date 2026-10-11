@@ -2657,7 +2657,7 @@ async fn setup_store_with_cdc_and_wait_for_index(
     cdc_scan_fn: CdcScanFn,
     fetch_row: Option<mpsc::Sender<FetchRow>>,
     expected_count: usize,
-) -> (HttpClient, impl Sized) {
+) -> (IndexMetadata, HttpClient, impl Sized) {
     const CDC_SAFETY_INTERVAL: Duration = Duration::from_millis(10);
 
     let db = db_basic::new();
@@ -2718,7 +2718,7 @@ async fn setup_store_with_cdc_and_wait_for_index(
     )
     .await;
 
-    (client, (server, senders))
+    (index, client, (server, senders))
 }
 
 fn range_scan_fn_three_vectors() -> RangeScanFn {
@@ -2763,7 +2763,7 @@ async fn cdc_insert_is_indexed(#[case] config: Config) {
 async fn cdc_delete_is_removed_from_the_index(#[case] config: Config) {
     crate::enable_tracing();
 
-    setup_store_with_cdc_and_wait_for_index(
+    let (index, client, _server) = setup_store_with_cdc_and_wait_for_index(
         config,
         range_scan_fn_three_vectors(),
         db_basic::cdc_scan_fn([([CqlValue::Int(1)], OperationType::RowDelete, 20)]),
@@ -2771,4 +2771,22 @@ async fn cdc_delete_is_removed_from_the_index(#[case] config: Config) {
         2,
     )
     .await;
+
+    let (primary_keys, _, _) = client
+        .ann(
+            &index.keyspace_name.clone().into(),
+            &index.index_name.clone().into(),
+            vec![1., 1., 1.].into(),
+            None,
+            NonZeroUsize::new(3).unwrap().into(),
+        )
+        .await;
+    let pks: Vec<_> = primary_keys[&"pk".into()]
+        .iter()
+        .map(|pk| pk.as_i64().unwrap())
+        .collect();
+    assert!(
+        !pks.contains(&1),
+        "the deleted row must not be found: {pks:?}"
+    );
 }
