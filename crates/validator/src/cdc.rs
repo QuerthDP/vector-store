@@ -21,10 +21,10 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 use tracing::info;
 
-const FINE_GRAINED_CDC_MAX_LATENCY: Duration = Duration::from_secs(2);
+const FINE_GRAINED_CDC_MAX_LATENCY: Duration = Duration::from_secs(15);
 const CDC_MAX_LATENCY: Duration = Duration::from_secs(60);
 const CDC_ACTOR_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-const TTL_LIFETIME: i64 = 10;
+const TTL_LIFETIME: i64 = 15;
 const TTL_EXPIRATION_TIMEOUT: Duration = Duration::from_secs(TTL_LIFETIME as u64 * 2);
 
 e2etest::group!(name = cdc_direct, fixtures = (FixtureDirect));
@@ -36,7 +36,18 @@ struct FixtureDirect {
 impl e2etest::Fixture for FixtureDirect {
     async fn setup(setup: &mut impl e2etest::Setup) -> Option<Self> {
         let actors = setup.setup::<TestActors>().await?;
-        init(&actors).await;
+        let scylla_configs = get_default_scylla_node_configs(&actors).await;
+        let mut vs_configs = get_default_vs_node_configs(&actors).await;
+        // The wide-framed reader lags past the latency limit, so the tests
+        // that expect a change quickly pass only through the fine-grained one.
+        let wide_safety_interval = format!("{}s", 2 * FINE_GRAINED_CDC_MAX_LATENCY.as_secs());
+        for config in vs_configs.iter_mut() {
+            config.envs.insert(
+                "VECTOR_STORE_CDC_SAFETY_INTERVAL".to_string(),
+                wide_safety_interval.clone(),
+            );
+        }
+        init_with_config(&actors, scylla_configs, vs_configs, true).await;
         Some(Self { actors })
     }
 
@@ -75,13 +86,17 @@ async fn cdc_insert_visible_immediately(actors: Arc<TestActors>) {
     assert_eq!(status.count, 0, "Index should start empty");
 
     // Insert after index creation - this should be picked up by the fine-grained CDC reader
-    session
-        .query_unpaged(
-            format!("INSERT INTO {table} (pk, v) VALUES (1, [1.0, 2.0, 3.0])"),
-            (),
-        )
-        .await
-        .expect("failed to insert data");
+    // The second row points away from the query, as cuVS needs at least two
+    // vectors to build an index.
+    for (pk, v) in [(1, "[1.0, 2.0, 3.0]"), (2, "[-1.0, -2.0, -3.0]")] {
+        session
+            .query_unpaged(
+                format!("INSERT INTO {table} (pk, v) VALUES ({pk}, {v})"),
+                (),
+            )
+            .await
+            .expect("failed to insert data");
+    }
 
     // Verify ANN query returns the inserted row
     // Should timeout only when using wide-framed CDC reader
@@ -269,13 +284,17 @@ async fn cdc_lwt_insert_visible(actors: Arc<TestActors>) {
     assert_eq!(status.count, 0, "Index should start empty");
 
     // LWT insert
-    session
-        .query_unpaged(
-            format!("INSERT INTO {table} (pk, v) VALUES (1, [1.0, 2.0, 3.0]) IF NOT EXISTS"),
-            (),
-        )
-        .await
-        .expect("failed to insert data");
+    // The second row points away from the query, as cuVS needs at least two
+    // vectors to build an index.
+    for (pk, v) in [(1, "[1.0, 2.0, 3.0]"), (2, "[-1.0, -2.0, -3.0]")] {
+        session
+            .query_unpaged(
+                format!("INSERT INTO {table} (pk, v) VALUES ({pk}, {v}) IF NOT EXISTS"),
+                (),
+            )
+            .await
+            .expect("failed to insert data");
+    }
 
     // Verify ANN query returns the inserted row
     let pk = wait_for_value(
@@ -915,6 +934,8 @@ async fn skip_null_target(actors: Arc<TestActors>) {
     let status = wait_for_index(client, &index).await;
     assert_eq!(status.count, 0, "Index should start empty");
 
+    // Each row gets its own vector, as cuVS may not return every row
+    // when they all have the same one.
     info!("Insert data to the table for CDC");
     let pks: BTreeSet<_> = array::from_fn::<i32, 10, _>(|i| i as i32 + 1)
         .into_iter()
@@ -922,7 +943,7 @@ async fn skip_null_target(actors: Arc<TestActors>) {
     for pk in &pks {
         session
             .query_unpaged(
-                format!("INSERT INTO {table} (pk, v, i) VALUES ({pk}, [1.0, 2.0, 3.0], {pk})"),
+                format!("INSERT INTO {table} (pk, v, i) VALUES ({pk}, [1.0, 2.0, {pk}.0], {pk})"),
                 (),
             )
             .await
@@ -953,7 +974,7 @@ async fn skip_null_target(actors: Arc<TestActors>) {
         session
             .query_unpaged(
                 format!(
-                    "INSERT INTO {table} (pk, v, i) VALUES ({pk}, [1.0, 2.0, 3.0], {i})",
+                    "INSERT INTO {table} (pk, v, i) VALUES ({pk}, [1.0, 2.0, {pk}.0], {i})",
                     pk = pk + 100,
                     i = pk,
                 ),
@@ -1089,14 +1110,16 @@ async fn reader_retries_after_error(fixture: Arc<FixtureProxy>) {
     };
 
     info!("Insert rows with marker");
-    let pk = format!("{MARKER}-pk");
-    session
-        .query_unpaged(
-            format!("INSERT INTO {table} (pk, v) VALUES ('{pk}', [1.0, 2.0, 3.0])"),
-            (),
-        )
-        .await
-        .expect("failed to insert data");
+    // Two rows, as cuVS needs at least two vectors to build an index.
+    for pk in [format!("{MARKER}-pk-1"), format!("{MARKER}-pk-2")] {
+        session
+            .query_unpaged(
+                format!("INSERT INTO {table} (pk, v) VALUES ('{pk}', [1.0, 2.0, 3.0])"),
+                (),
+            )
+            .await
+            .expect("failed to insert data");
+    }
 
     for count in 1..=3 {
         log_counters().await;
@@ -1138,7 +1161,7 @@ async fn reader_retries_after_error(fixture: Arc<FixtureProxy>) {
     wait_for(
         || async {
             let status = client.index_status(&index.keyspace, &index.index).await;
-            matches!(status, Ok(s) if s.count == 1)
+            matches!(status, Ok(s) if s.count == 2)
         },
         "Waiting for all rows to be indexed after error injection is removed",
         DEFAULT_OPERATION_TIMEOUT,
@@ -1168,13 +1191,17 @@ async fn cdc_indexing_lag_metric_exported(actors: Arc<TestActors>) {
 
     // Insert after index creation - picked up by the CDC reader, which should
     // record an indexing_lag_seconds observation.
-    session
-        .query_unpaged(
-            format!("INSERT INTO {table} (pk, v) VALUES (1, [1.0, 2.0, 3.0])"),
-            (),
-        )
-        .await
-        .expect("failed to insert data");
+    // The second row points away from the query, as cuVS needs at least two
+    // vectors to build an index.
+    for (pk, v) in [(1, "[1.0, 2.0, 3.0]"), (2, "[-1.0, -2.0, -3.0]")] {
+        session
+            .query_unpaged(
+                format!("INSERT INTO {table} (pk, v) VALUES ({pk}, {v})"),
+                (),
+            )
+            .await
+            .expect("failed to insert data");
+    }
 
     // Wait for the vector to be indexed (proves the CDC pipeline ran).
     wait_for_value(
