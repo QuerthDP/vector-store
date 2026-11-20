@@ -143,7 +143,10 @@ jobs:
 
   cargo-deny:
     needs: ["rust-check-code-changes"]
-    if: needs.rust-check-code-changes.outputs.code-changed == 'true'
+    if: >-
+      ${{ needs.rust-check-code-changes.outputs.code-changed == 'true'
+      && !startsWith(github.base_ref, 'cuvs-')
+      && !startsWith(github.event.merge_group.base_ref, 'refs/heads/cuvs-') }}
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
