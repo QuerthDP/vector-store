@@ -142,6 +142,38 @@ pub(crate) async fn setup_store_with_quantization(
     IndexMetadata,
     DbBasic,
 ) {
+    setup_store_with_space_type(
+        config,
+        partitioning,
+        primary_keys,
+        partition_key_count,
+        columns,
+        range_scan_fn,
+        fetch_vector,
+        quantization,
+        dimension,
+        SpaceType::Euclidean,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn setup_store_with_space_type(
+    config: Config,
+    partitioning: DbIndexPartitioning,
+    primary_keys: impl IntoIterator<Item = ColumnName>,
+    partition_key_count: usize,
+    columns: impl IntoIterator<Item = (ColumnName, NativeType)>,
+    range_scan_fn: Option<RangeScanFn>,
+    fetch_vector: Option<mpsc::Sender<FetchVector>>,
+    quantization: Quantization,
+    dimension: Dimensions,
+    space_type: SpaceType,
+) -> (
+    impl std::future::Future<Output = (HttpClient, impl Sized, impl Sized)>,
+    IndexMetadata,
+    DbBasic,
+) {
     let db = db_basic::new();
 
     let primary_keys = primary_keys.into_iter().collect_nonempty_arc().unwrap();
@@ -172,7 +204,7 @@ pub(crate) async fn setup_store_with_quantization(
             connectivity: Connectivity::default(),
             expansion_add: ExpansionAdd::default(),
             expansion_search: ExpansionSearch::default(),
-            space_type: SpaceType::Euclidean,
+            space_type,
             quantization,
         }),
     };
@@ -370,6 +402,90 @@ async fn simple_create_search_delete_index(#[case] config: Config) {
 #[case::usearch(usearch_test_config())]
 #[case::diskann(diskann_test_config())]
 #[case::diskann_scylla(diskann_scylla_test_config())]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
+#[tokio::test]
+async fn ann_reports_the_same_distances_on_every_backend(
+    #[case] config: Config,
+    #[values(SpaceType::Euclidean, SpaceType::Cosine, SpaceType::DotProduct)] space_type: SpaceType,
+    #[values(3, 4)] dimensions: usize,
+) {
+    crate::enable_tracing();
+
+    let rows: [Vec<f32>; 3] = [[1., 2., 2., 0.], [2., 1., -2., 0.], [-1., -2., -2., 0.]]
+        .map(|row| row[..dimensions].to_vec());
+    let expected = match space_type {
+        SpaceType::Euclidean => [0., 18., 36.],
+        SpaceType::Cosine => [0., 1., 2.],
+        SpaceType::DotProduct => [-8., 1., 10.],
+        SpaceType::Hamming => unreachable!(),
+    };
+    let (run, index, _db) = setup_store_with_space_type(
+        config,
+        DbIndexPartitioning::Global,
+        ["pk".into()],
+        1,
+        [("pk".to_string().into(), NativeType::Int)],
+        Some(db_basic::range_scan_fn_vectors(
+            rows.clone()
+                .into_iter()
+                .zip(1..)
+                .map(|(row, pk)| ([CqlValue::Int(pk)], Some(row.into()), [], 10)),
+        )),
+        Some(db_basic::fetch_vector({
+            let rows = rows.clone();
+            move |pk| match pk.get(0).unwrap() {
+                CqlValue::Int(pk) => Ok(Some(rows[pk as usize - 1].clone().into())),
+                _ => panic!("Unexpected primary key: {:?}", pk),
+            }
+        })),
+        Quantization::F32,
+        NonZeroUsize::new(dimensions).unwrap().into(),
+        space_type,
+    )
+    .await;
+    let (client, _server, _config_tx) = run.await;
+    let keyspace_name = index.keyspace_name.clone().into();
+    let index_name = index.index_name.clone().into();
+    wait_for(
+        || async {
+            client
+                .index_status(&keyspace_name, &index_name)
+                .await
+                .is_ok_and(|status| status.status == IndexStatus::Serving && status.count == 3)
+        },
+        "Waiting for 3 vectors to be indexed",
+    )
+    .await;
+
+    let (primary_keys, distances, _) = client
+        .ann(
+            &keyspace_name,
+            &index_name,
+            rows[0].clone().into(),
+            None,
+            NonZeroUsize::new(3).unwrap().into(),
+        )
+        .await;
+
+    let pks: Vec<_> = primary_keys[&"pk".into()]
+        .iter()
+        .map(|pk| pk.as_i64().unwrap() as usize)
+        .collect();
+    assert!(pks.contains(&1), "the query itself must be found: {pks:?}");
+    for (pk, distance) in pks.into_iter().zip(distances) {
+        let (distance, expected) = (f32::from(distance), expected[pk - 1]);
+        assert!(
+            (distance - expected).abs() < 1e-4,
+            "{pk}: {distance} vs {expected}"
+        );
+    }
+}
+
+#[rstest]
+#[case::usearch(usearch_test_config())]
+#[case::diskann(diskann_test_config())]
+#[case::diskann_scylla(diskann_scylla_test_config())]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
 #[tokio::test]
 async fn failed_db_index_create(#[case] config: Config) {
     crate::enable_tracing();
@@ -492,6 +608,7 @@ async fn failed_db_index_create(#[case] config: Config) {
 #[case::usearch(usearch_test_config())]
 #[case::diskann(diskann_test_config())]
 #[case::diskann_scylla(diskann_scylla_test_config())]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
 #[tokio::test]
 async fn ann_returns_requested_column_values(#[case] config: Config) {
     crate::enable_tracing();
@@ -580,7 +697,8 @@ async fn ann_returns_requested_column_values(#[case] config: Config) {
 #[case::usearch(usearch_test_config())]
 #[case::diskann(diskann_test_config())]
 #[case::diskann_scylla(diskann_scylla_test_config())]
-#[timeout(Duration::from_secs(10))]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
+#[timeout(Duration::from_secs(20))]
 #[tokio::test]
 async fn ann_return_columns_null_for_column_not_tracked_by_index(#[case] config: Config) {
     crate::enable_tracing();
@@ -591,17 +709,16 @@ async fn ann_return_columns_null_for_column_not_tracked_by_index(#[case] config:
         ["pk".into()],
         1,
         [("pk".to_string().into(), NativeType::Int)],
-        Some(db_basic::range_scan_fn_vectors([(
-            [CqlValue::Int(1)],
-            Some(vec![1., 1., 1.].into()),
-            [],
-            10,
-        )])),
+        Some(db_basic::range_scan_fn_vectors([
+            ([CqlValue::Int(1)], Some(vec![1., 1., 1.].into()), [], 10),
+            ([CqlValue::Int(2)], Some(vec![2., 2., 2.].into()), [], 10),
+        ])),
         Some(db_basic::fetch_vector(|pk| match pk.get(0).unwrap() {
             CqlValue::Int(1) => Ok(Some(vec![1., 1., 1.].into())),
+            CqlValue::Int(2) => Ok(Some(vec![2., 2., 2.].into())),
             _ => panic!("Unexpected primary key: {:?}", pk),
         })),
-        Some(1),
+        Some(2),
     )
     .await;
 
@@ -683,7 +800,8 @@ async fn ann_return_columns_includes_target_vector() {
 #[rstest]
 #[case::diskann(diskann_test_config())]
 #[case::diskann_scylla(diskann_scylla_test_config())]
-#[timeout(Duration::from_secs(10))]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
+#[timeout(Duration::from_secs(20))]
 #[tokio::test]
 async fn ann_return_columns_target_vector_unsupported(#[case] config: Config) {
     crate::enable_tracing();
@@ -694,14 +812,16 @@ async fn ann_return_columns_target_vector_unsupported(#[case] config: Config) {
         ["pk".into()],
         1,
         [("pk".to_string().into(), NativeType::Int)],
-        Some(db_basic::range_scan_fn_vectors([(
-            [CqlValue::Int(1)],
-            Some(vec![1., 2., -3.].into()),
-            [],
-            10,
-        )])),
-        None,
-        Some(1),
+        Some(db_basic::range_scan_fn_vectors([
+            ([CqlValue::Int(1)], Some(vec![1., 2., -3.].into()), [], 10),
+            ([CqlValue::Int(2)], Some(vec![2., 2., 2.].into()), [], 10),
+        ])),
+        Some(db_basic::fetch_vector(|pk| match pk.get(0).unwrap() {
+            CqlValue::Int(1) => Ok(Some(vec![1., 2., -3.].into())),
+            CqlValue::Int(2) => Ok(Some(vec![2., 2., 2.].into())),
+            _ => panic!("Unexpected primary key: {:?}", pk),
+        })),
+        Some(2),
     )
     .await;
 
@@ -860,6 +980,7 @@ async fn ann_filtered_ann_returns_empty_column_values_for_partition_with_no_rows
 #[case::usearch(usearch_test_config())]
 #[case::diskann(diskann_test_config())]
 #[case::diskann_scylla(diskann_scylla_test_config())]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
 #[tokio::test]
 async fn ann_returns_bad_request_when_provided_vector_size_is_not_eq_index_dimensions(
     #[case] config: Config,
@@ -874,14 +995,26 @@ async fn ann_returns_bad_request_when_provided_vector_size_is_not_eq_index_dimen
             ("pk".to_string().into(), NativeType::Int),
             ("ck".to_string().into(), NativeType::Text),
         ],
-        Some(db_basic::range_scan_fn_vectors([(
-            [CqlValue::Int(1), CqlValue::Text("one".to_string())],
-            Some(vec![1., 1., 1.].into()),
-            [],
-            10,
-        )])),
-        None,
-        Some(1),
+        Some(db_basic::range_scan_fn_vectors([
+            (
+                [CqlValue::Int(1), CqlValue::Text("one".to_string())],
+                Some(vec![1., 1., 1.].into()),
+                [],
+                10,
+            ),
+            (
+                [CqlValue::Int(2), CqlValue::Text("two".to_string())],
+                Some(vec![2., 2., 2.].into()),
+                [],
+                10,
+            ),
+        ])),
+        Some(db_basic::fetch_vector(|pk| match pk.get(0).unwrap() {
+            CqlValue::Int(1) => Ok(Some(vec![1., 1., 1.].into())),
+            CqlValue::Int(2) => Ok(Some(vec![2., 2., 2.].into())),
+            _ => panic!("Unexpected primary key: {:?}", pk),
+        })),
+        Some(2),
     )
     .await;
 
@@ -949,6 +1082,7 @@ async fn ann_returns_bad_request_when_filtering_required_but_not_allowed() {
 #[case::usearch(usearch_test_config())]
 #[case::diskann(diskann_test_config())]
 #[case::diskann_scylla(diskann_scylla_test_config())]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
 #[tokio::test]
 async fn ann_fail_while_building_when_node_is_bootstrapping(#[case] config: Config) {
     crate::enable_tracing();
@@ -1000,6 +1134,7 @@ async fn ann_fail_while_building_when_node_is_bootstrapping(#[case] config: Conf
 #[case::usearch(usearch_test_config())]
 #[case::diskann(diskann_test_config())]
 #[case::diskann_scylla(diskann_scylla_test_config())]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
 #[tokio::test]
 async fn ann_fail_while_building_when_node_is_serving(#[case] config: Config) {
     crate::enable_tracing();
@@ -1010,14 +1145,16 @@ async fn ann_fail_while_building_when_node_is_serving(#[case] config: Config) {
         ["pk".into()],
         1,
         [("pk".to_string().into(), NativeType::Int)],
-        Some(db_basic::range_scan_fn_vectors([(
-            [CqlValue::Int(1)],
-            Some(vec![1., 1., 1.].into()),
-            [],
-            10,
-        )])),
-        None,
-        Some(1),
+        Some(db_basic::range_scan_fn_vectors([
+            ([CqlValue::Int(1)], Some(vec![1., 1., 1.].into()), [], 10),
+            ([CqlValue::Int(2)], Some(vec![2., 2., 2.].into()), [], 10),
+        ])),
+        Some(db_basic::fetch_vector(|pk| match pk.get(0).unwrap() {
+            CqlValue::Int(1) => Ok(Some(vec![1., 1., 1.].into())),
+            CqlValue::Int(2) => Ok(Some(vec![2., 2., 2.].into())),
+            _ => panic!("Unexpected primary key: {:?}", pk),
+        })),
+        Some(2),
     )
     .await;
 
@@ -1094,6 +1231,7 @@ async fn ann_fail_while_building_when_node_is_serving(#[case] config: Config) {
 #[case::usearch(usearch_test_config())]
 #[case::diskann(diskann_test_config())]
 #[case::diskann_scylla(diskann_scylla_test_config())]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
 #[tokio::test]
 async fn index_omits_vectors_with_wrong_number_of_primary_keys(#[case] config: Config) {
     crate::enable_tracing();
@@ -1116,9 +1254,19 @@ async fn index_omits_vectors_with_wrong_number_of_primary_keys(#[case] config: C
                 [],
                 10,
             ),
+            (
+                vec![CqlValue::Int(3)],
+                Some(vec![3., 3., 3.].into()),
+                [],
+                10,
+            ),
         ])),
-        None,
-        Some(1),
+        Some(db_basic::fetch_vector(|pk| match pk.get(0).unwrap() {
+            CqlValue::Int(1) => Ok(Some(vec![1., 1., 1.].into())),
+            CqlValue::Int(3) => Ok(Some(vec![3., 3., 3.].into())),
+            _ => panic!("Unexpected primary key: {:?}", pk),
+        })),
+        Some(2),
     )
     .await;
 }
@@ -2245,7 +2393,8 @@ async fn http_server_is_responsive_when_index_add_hangs() {
 #[case::usearch(usearch_test_config())]
 #[case::diskann(diskann_test_config())]
 #[case::diskann_scylla(diskann_scylla_test_config())]
-#[timeout(Duration::from_secs(10))]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
+#[timeout(Duration::from_secs(20))]
 #[tokio::test]
 async fn null_vector_is_not_indexed(#[case] config: Config) {
     crate::enable_tracing();
@@ -2259,8 +2408,13 @@ async fn null_vector_is_not_indexed(#[case] config: Config) {
         Some(db_basic::range_scan_fn_vectors([
             ([CqlValue::Int(1)], Some(vec![1., 1., 1.].into()), [], 10),
             ([CqlValue::Int(2)], None, [], 20),
+            ([CqlValue::Int(3)], Some(vec![3., 3., 3.].into()), [], 30),
         ])),
-        None,
+        Some(db_basic::fetch_vector(|pk| match pk.get(0).unwrap() {
+            CqlValue::Int(1) => Ok(Some(vec![1., 1., 1.].into())),
+            CqlValue::Int(3) => Ok(Some(vec![3., 3., 3.].into())),
+            _ => panic!("Unexpected primary key: {:?}", pk),
+        })),
     )
     .await;
     let (client, _server, _config_tx) = run.await;
@@ -2273,10 +2427,10 @@ async fn null_vector_is_not_indexed(#[case] config: Config) {
                 .index_status(&keyspace_name, &index_name)
                 .await
                 .is_ok_and(|status| {
-                    status.status == httpapi::IndexStatus::Serving && status.count == 1
+                    status.status == httpapi::IndexStatus::Serving && status.count == 2
                 })
         },
-        "Waiting for exactly 1 vector to be indexed (null vector must be skipped)",
+        "Waiting for exactly 2 vectors to be indexed (null vector must be skipped)",
     )
     .await;
 }
@@ -2294,7 +2448,7 @@ async fn null_vector_is_not_indexed(#[case] config: Config) {
 #[case::diskann(diskann_test_config())]
 #[case::diskann_scylla(diskann_scylla_test_config())]
 #[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
-#[timeout(Duration::from_secs(10))]
+#[timeout(Duration::from_secs(20))]
 #[tokio::test]
 async fn similarity_scores_are_decreasing_and_correctly_converted(#[case] config: Config) {
     crate::enable_tracing();
@@ -2433,6 +2587,7 @@ async fn similarity_scores_are_decreasing_and_correctly_converted(#[case] config
 #[case::usearch(usearch_test_config())]
 #[case::diskann(diskann_test_config())]
 #[case::diskann_scylla(diskann_scylla_test_config())]
+#[cfg_attr(feature = "gpu", case::cuvs(cuvs_test_config()))]
 #[tokio::test]
 async fn empty_index_has_zero_count(#[case] config: Config) {
     crate::enable_tracing();
@@ -2502,7 +2657,7 @@ async fn setup_store_with_cdc_and_wait_for_index(
     cdc_scan_fn: CdcScanFn,
     fetch_row: Option<mpsc::Sender<FetchRow>>,
     expected_count: usize,
-) -> (HttpClient, impl Sized) {
+) -> (IndexMetadata, HttpClient, impl Sized) {
     const CDC_SAFETY_INTERVAL: Duration = Duration::from_millis(10);
 
     let db = db_basic::new();
@@ -2563,7 +2718,7 @@ async fn setup_store_with_cdc_and_wait_for_index(
     )
     .await;
 
-    (client, (server, senders))
+    (index, client, (server, senders))
 }
 
 fn range_scan_fn_three_vectors() -> RangeScanFn {
@@ -2608,7 +2763,7 @@ async fn cdc_insert_is_indexed(#[case] config: Config) {
 async fn cdc_delete_is_removed_from_the_index(#[case] config: Config) {
     crate::enable_tracing();
 
-    setup_store_with_cdc_and_wait_for_index(
+    let (index, client, _server) = setup_store_with_cdc_and_wait_for_index(
         config,
         range_scan_fn_three_vectors(),
         db_basic::cdc_scan_fn([([CqlValue::Int(1)], OperationType::RowDelete, 20)]),
@@ -2616,4 +2771,22 @@ async fn cdc_delete_is_removed_from_the_index(#[case] config: Config) {
         2,
     )
     .await;
+
+    let (primary_keys, _, _) = client
+        .ann(
+            &index.keyspace_name.clone().into(),
+            &index.index_name.clone().into(),
+            vec![1., 1., 1.].into(),
+            None,
+            NonZeroUsize::new(3).unwrap().into(),
+        )
+        .await;
+    let pks: Vec<_> = primary_keys[&"pk".into()]
+        .iter()
+        .map(|pk| pk.as_i64().unwrap())
+        .collect();
+    assert!(
+        !pks.contains(&1),
+        "the deleted row must not be found: {pks:?}"
+    );
 }
