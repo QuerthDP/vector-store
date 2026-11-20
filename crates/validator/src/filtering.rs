@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tracing::info;
 use uuid::Uuid;
 
-e2etest::group!(name = filtering, fixtures = (Fixture));
+e2etest::group!(name = filtering, fixtures = (CuvsUnsupported, Fixture));
 
 struct Fixture {
     actors: Arc<TestActors>,
