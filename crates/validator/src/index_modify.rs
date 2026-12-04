@@ -6,6 +6,7 @@
 use crate::TestActors;
 use crate::common;
 use crate::common::CreateIndexQuery;
+use crate::common::CuvsUnsupported;
 use crate::common::DEFAULT_OPERATION_TIMEOUT;
 use crate::common::TableName;
 use crate::common::unique_id;
@@ -19,7 +20,10 @@ use scylla::serialize::row::SerializeRow;
 use std::sync::Arc;
 use tracing::info;
 
-e2etest::group!(name = index_modify, fixtures = (GroupFixture));
+e2etest::group!(
+    name = index_modify,
+    fixtures = (CuvsUnsupported, GroupFixture)
+);
 
 struct GroupFixture {
     actors: Arc<TestActors>,
