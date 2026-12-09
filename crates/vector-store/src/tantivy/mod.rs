@@ -570,17 +570,13 @@ async fn write_session(
             }
         }
 
-        let closed = index.handle.is_closed();
         // A session that gives way may leave merges running, and finishing the writer
         // waits for them. The merges of a closed index are abandoned.
-        let finished = tokio::task::spawn_blocking(move || {
-            if closed {
-                return Ok(());
+        if !index.handle.is_closed() {
+            let finished = tokio::task::spawn_blocking(move || writer.finish());
+            if let Ok(Err(err)) = finished.await {
+                error!("tantivy: failed to stop writer for {key}: {err}");
             }
-            writer.finish()
-        });
-        if let Ok(Err(err)) = finished.await {
-            error!("tantivy: failed to stop writer for {key}: {err}");
         }
         let mut session = index.session.lock().unwrap();
         // The session ends when there is nothing to flush now.
