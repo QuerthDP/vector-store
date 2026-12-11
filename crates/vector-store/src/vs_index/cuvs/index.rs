@@ -109,29 +109,38 @@ impl BuiltIndex {
         })
     }
 
+    /// Searches `queries`, packed rows of `dimensions` values, in one call,
+    /// returning `limit` slots per query.
     fn search(
         &self,
         resources: &Resources,
         params: &SearchParams,
-        query: &[f32],
+        queries: &[f32],
+        dimensions: usize,
         limit: usize,
-    ) -> anyhow::Result<Vec<(PrimaryId, f32)>> {
-        const NUM_QUERIES: usize = 1;
-        let query = DeviceMatrix::from_host(resources, query, NUM_QUERIES, query.len())?;
+    ) -> anyhow::Result<Vec<Vec<(PrimaryId, f32)>>> {
+        let count = queries.len() / dimensions;
+        let queries = DeviceMatrix::from_host(resources, queries, count, dimensions)?;
 
-        let mut neighbors = DeviceMatrix::<u32>::new(NUM_QUERIES, limit)?;
-        let mut distances = DeviceMatrix::<f32>::new(NUM_QUERIES, limit)?;
+        let mut neighbors = DeviceMatrix::<u32>::new(count, limit)?;
+        let mut distances = DeviceMatrix::<f32>::new(count, limit)?;
         self.index
-            .search(resources, params, &query, &mut neighbors, &mut distances)
+            .search(resources, params, &queries, &mut neighbors, &mut distances)
             .map_err(|err| anyhow!("failed to search cuVS CAGRA index: {err}"))?;
 
         let neighbors = neighbors.to_host(resources)?;
         let distances = distances.to_host(resources)?;
         Ok(neighbors
-            .into_iter()
-            .zip(distances)
-            // Skip the slots CAGRA found no row for.
-            .filter_map(|(row, distance)| Some((*self.ids.get(row as usize)?, distance)))
+            .chunks(limit)
+            .zip(distances.chunks(limit))
+            .map(|(neighbors, distances)| {
+                neighbors
+                    .iter()
+                    .zip(distances)
+                    // Skip the slots CAGRA found no row for.
+                    .filter_map(|(&row, &distance)| Some((*self.ids.get(row as usize)?, distance)))
+                    .collect()
+            })
             .collect())
     }
 }
@@ -211,25 +220,53 @@ impl CuvsIndex {
         self.built.as_ref().map_or(0, |built| built.ids.len())
     }
 
-    /// Searches the last built graph, so rows staged since then are not found.
+    pub(super) fn validate(&self, query: &Vector) -> anyhow::Result<()> {
+        validator::embedding_dimensions(query, self.params.dimensions)
+    }
+
+    /// Searches the last built graph for every query in one pass, so rows
+    /// staged since then are not found. The graph is searched for the largest
+    /// limit, and each query's matches are cut to its own.
     pub(super) fn search(
         &self,
-        query: &Vector,
-        limit: Limit,
-    ) -> anyhow::Result<Vec<(PrimaryId, Distance)>> {
-        validator::embedding_dimensions(query, self.params.dimensions)?;
+        queries: &[(&Vector, Limit)],
+    ) -> anyhow::Result<Vec<Vec<(PrimaryId, Distance)>>> {
+        for (query, _) in queries {
+            self.validate(query)?;
+        }
 
         let Some(built) = &self.built else {
+            return Ok(vec![Vec::new(); queries.len()]);
+        };
+        let Some(limit) = queries.iter().map(|(_, limit)| limit.0.get()).max() else {
             return Ok(Vec::new());
         };
 
-        let limit = limit.0.get().min(built.ids.len());
+        let limit = limit.min(built.ids.len());
         let search_params = self.params.to_search_params(limit)?;
+        let values: Vec<f32> = queries
+            .iter()
+            .flat_map(|(query, _)| query.as_slice())
+            .copied()
+            .collect();
 
         built
-            .search(&self.resources, &search_params, query.as_slice(), limit)?
+            .search(
+                &self.resources,
+                &search_params,
+                &values,
+                self.params.dimensions.0.get(),
+                limit,
+            )?
             .into_iter()
-            .map(|(primary_id, distance)| Ok((primary_id, self.params.distance(distance)?)))
+            .zip(queries)
+            .map(|(matches, (_, limit))| {
+                matches
+                    .into_iter()
+                    .take(limit.0.get())
+                    .map(|(primary_id, distance)| Ok((primary_id, self.params.distance(distance)?)))
+                    .collect()
+            })
             .collect()
     }
 
@@ -501,16 +538,44 @@ mod tests {
         let rows = 1024;
         let index = built_index(rows);
 
-        let found = index.search(&vector(&[0.5; 4]), limit(value)).unwrap();
+        let found = index.search(&[(&vector(&[0.5; 4]), limit(value))]).unwrap();
 
-        assert!(found.len() <= value.min(rows));
+        assert_eq!(found.len(), 1);
+        assert!(found[0].len() <= value.min(rows));
+    }
+
+    #[test]
+    fn search_answers_each_query_of_a_batch_with_its_own_limit() {
+        let vectors = many_vectors(1024, 4);
+        let index = built_index(vectors.len());
+        let queries = [
+            (&vectors[10], limit(1)),
+            (&vectors[500], limit(10)),
+            (&vectors[1000], limit(3)),
+        ];
+
+        let found = index.search(&queries).unwrap();
+
+        assert_eq!(found.len(), queries.len());
+        for ((row, limit), matches) in [(10, 1), (500, 10), (1000, 3)].into_iter().zip(&found) {
+            assert!(matches.len() <= limit);
+            assert_eq!(
+                matches.first().map(|(id, _)| *id),
+                Some((row as u64).into())
+            );
+        }
     }
 
     #[test]
     fn search_rejects_a_query_of_the_wrong_dimensions() {
         let index = built_index(256);
 
-        let err = index.search(&vector(&[1.0; 3]), limit(1)).unwrap_err();
+        let err = index
+            .search(&[
+                (&vector(&[1.0; 4]), limit(1)),
+                (&vector(&[1.0; 3]), limit(1)),
+            ])
+            .unwrap_err();
 
         assert!(
             matches!(

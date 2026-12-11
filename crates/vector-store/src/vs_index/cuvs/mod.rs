@@ -15,6 +15,7 @@ use crate::Vector;
 use crate::VsIndexFactory;
 use crate::db_index::DbIndex;
 use crate::perf;
+use crate::table::PartitionId;
 use crate::table::Table;
 use crate::table::TableSearch;
 use crate::vs_index;
@@ -34,6 +35,7 @@ use std::thread;
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tracing::Instrument;
 use tracing::debug;
@@ -105,6 +107,7 @@ fn new(
     let (tx_search, mut rx_search) = mpsc::channel(channel_size);
     let (tx_gpu, mut rx_gpu) = mpsc::channel(channel_size);
     let built = Arc::new(Notify::new());
+    let batch_size = channel_size;
 
     let thread_key = index_key.clone();
     let thread_built = Arc::clone(&built);
@@ -127,14 +130,33 @@ fn new(
             };
 
             debug!("cuVS thread starting for {thread_key}");
-            while let Some(request) = rx_gpu.blocking_recv() {
+            // Searches queued back to back go to the GPU together, so they
+            // share the transfers and stream syncs of a single search.
+            let mut searches = Vec::new();
+            loop {
+                let request = if searches.is_empty() {
+                    let Some(request) = rx_gpu.blocking_recv() else {
+                        break;
+                    };
+                    request
+                } else {
+                    let Ok(request) = rx_gpu.try_recv() else {
+                        ann(&index, table.as_ref(), std::mem::take(&mut searches));
+                        continue;
+                    };
+                    request
+                };
                 handle(
                     &mut index,
                     &thread_built,
                     table.as_ref(),
                     &thread_key,
+                    &mut searches,
                     request,
                 );
+                if searches.len() >= batch_size {
+                    ann(&index, table.as_ref(), std::mem::take(&mut searches));
+                }
             }
             debug!("cuVS thread finished for {thread_key}");
         })
@@ -203,10 +225,14 @@ fn handle(
     built: &Notify,
     table: &RwLock<impl TableSearch>,
     index_key: &IndexKey,
+    searches: &mut Vec<AnnRequest>,
     request: Request,
 ) {
     match request {
         Request::Flush => {
+            // A build replaces the graph, so the searches queued before it
+            // are answered first.
+            ann(index, table, std::mem::take(searches));
             if let Err(err) = index.build() {
                 error!("Unable to build cuVS index {index_key}: {err}");
             }
@@ -244,14 +270,13 @@ fn handle(
             return_columns,
             tx,
         })) => {
-            _ = tx.send(ann(
-                index,
-                table,
-                &index_key,
-                &embedding,
+            searches.push(AnnRequest {
+                index_key,
+                embedding,
                 limit,
-                &return_columns,
-            ));
+                return_columns,
+                tx,
+            });
         }
         Request::Message(Message::Search(VsIndexSearch::FilteredAnn { tx, .. })) => {
             _ = tx.send(Err(anyhow!(
@@ -261,47 +286,99 @@ fn handle(
     }
 }
 
-fn ann(
+struct AnnRequest {
+    index_key: IndexKey,
+    embedding: Vector,
+    limit: Limit,
+    return_columns: Arc<[ColumnName]>,
+    tx: oneshot::Sender<AnnR>,
+}
+
+/// Answers every request, searching the graph once for those that are valid.
+fn ann(index: &CuvsIndex, table: &RwLock<impl TableSearch>, requests: Vec<AnnRequest>) {
+    let mut searches = Vec::with_capacity(requests.len());
+    for request in requests {
+        match prepare_ann(index, table, &request) {
+            Ok(Some(partition_id)) => searches.push((request, partition_id)),
+            Ok(None) => {
+                _ = request.tx.send(Ok((
+                    vec![],
+                    vec![],
+                    empty_column_values(&request.return_columns),
+                )));
+            }
+            Err(err) => {
+                _ = request.tx.send(Err(err));
+            }
+        }
+    }
+    if searches.is_empty() {
+        return;
+    }
+
+    let queries: Vec<_> = searches
+        .iter()
+        .map(|(request, _)| (&request.embedding, request.limit))
+        .collect();
+    let found = match index.search(&queries) {
+        Ok(found) => found,
+        Err(err) => {
+            // `anyhow::Error` is not `Clone`, so each request gets its own.
+            for (request, _) in searches {
+                _ = request.tx.send(Err(anyhow!("{err:#}")));
+            }
+            return;
+        }
+    };
+
+    let table = table.read().unwrap();
+    for ((request, partition_id), matches) in searches.into_iter().zip(found) {
+        let mut primary_keys = Vec::new();
+        let mut distances = Vec::new();
+        let mut column_values = empty_column_values(&request.return_columns);
+        for (primary_id, distance) in matches {
+            let Some(primary_key) = table.primary_key(partition_id, primary_id) else {
+                continue;
+            };
+            primary_keys.push(primary_key);
+            distances.push(distance);
+            for (column, values) in &mut column_values {
+                values.push(table.column_value_for(partition_id, primary_id, column));
+            }
+        }
+        _ = request
+            .tx
+            .send(Ok((primary_keys, distances, column_values)));
+    }
+}
+
+/// Checks what can fail for one request alone, so that it does not fail the
+/// whole batch, and finds its partition, if the index has one.
+fn prepare_ann(
     index: &CuvsIndex,
     table: &RwLock<impl TableSearch>,
-    index_key: &IndexKey,
-    embedding: &Vector,
-    limit: Limit,
-    return_columns: &[ColumnName],
-) -> AnnR {
-    let Some((partition_id, _)) = table.read().unwrap().partition_id(index_key, None) else {
-        warn!("partition id not found for index key {index_key} during ann");
-        return Ok((vec![], vec![], empty_column_values(return_columns)));
+    request: &AnnRequest,
+) -> anyhow::Result<Option<PartitionId>> {
+    index.validate(&request.embedding)?;
+
+    let table = table.read().unwrap();
+    let Some((partition_id, _)) = table.partition_id(&request.index_key, None) else {
+        warn!(
+            "partition id not found for index key {} during ann",
+            request.index_key
+        );
+        return Ok(None);
     };
 
     // The graph keeps the vectors on the GPU only, so the indexed column
     // cannot be returned.
     if let Some(target_column) = table
-        .read()
-        .unwrap()
         .target_column(partition_id.index_id())
-        .filter(|target_column| return_columns.contains(target_column))
+        .filter(|target_column| request.return_columns.contains(target_column))
     {
         bail!("returning the indexed column '{target_column}' is not supported by cuVS");
     }
-
-    let matches = index.search(embedding, limit)?;
-
-    let table = table.read().unwrap();
-    let mut primary_keys = Vec::new();
-    let mut distances = Vec::new();
-    let mut column_values = empty_column_values(return_columns);
-    for (primary_id, distance) in matches {
-        let Some(primary_key) = table.primary_key(partition_id, primary_id) else {
-            continue;
-        };
-        primary_keys.push(primary_key);
-        distances.push(distance);
-        for (column, values) in &mut column_values {
-            values.push(table.column_value_for(partition_id, primary_id, column));
-        }
-    }
-    Ok((primary_keys, distances, column_values))
+    Ok(Some(partition_id))
 }
 
 #[cfg(test)]
