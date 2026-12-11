@@ -138,17 +138,13 @@ jobs:
         testcase: ${{fromJSON(needs.validator-get-validator-test-list.outputs.testcases)}}
 
   validator-run-validator-tests-gpu:
-    needs: ["validator-config", "validator-get-scylla-nightly-digest", "validator-build-vector-store-gpu", "validator-get-validator-test-list"]
+    needs: ["validator-config", "validator-get-scylla-nightly-digest", "validator-build-vector-store-gpu", "validator-build-validator"]
     uses: $/.github/workflows/run-validator-tests.yml
     with:
       os: gpu
       arch: ${{ fromJSON(needs.validator-config.outputs.config).arch }}
-      testcase: ${{ matrix.testcase }}
+      testcase: vector_search_validator
       gpu: true
-    strategy:
-      fail-fast: false
-      matrix:
-        testcase: ${{fromJSON(needs.validator-get-validator-test-list.outputs.testcases)}}
 
   validator-workflow-status:
     needs: ["validator-check-code-changes", "validator-config", "validator-get-scylla-nightly-digest", "validator-build-validator", "validator-build-vector-store", "validator-build-vector-store-gpu", "validator-get-validator-test-list", "validator-run-validator-tests", "validator-run-validator-tests-gpu"]

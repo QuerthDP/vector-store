@@ -96,4 +96,4 @@ jobs:
         [[ "$scylla_image" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || { echo "invalid scylla image reference: '$scylla_image'"; exit 1; }
         echo "scylla image: $scylla_image"
         export LD_LIBRARY_PATH="$VECTOR_STORE_CUVS_GPU_PREFIX/env/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        ./vector-search-validator run "$scylla_image" ./vector-store "${testcase}::*" --verbose
+        ./vector-search-validator run --memory-budget 16 "$scylla_image" ./vector-store "${testcase}::*" --verbose
