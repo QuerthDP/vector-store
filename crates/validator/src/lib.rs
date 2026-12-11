@@ -99,6 +99,12 @@ struct RunArgs {
     #[arg(long, default_value = "false")]
     disable_colors: bool,
 
+    /// Memory in GiB the tests may use, which limits how many of them run
+    /// at once. Defaults to, and is capped at, the total memory
+    /// of the machine or its cgroup.
+    #[arg(long, value_name = "GIB")]
+    memory_budget: Option<u64>,
+
     /// Enable duplicating errors information into the stderr stream.
     #[arg(long, default_value = "false")]
     duplicate_errors: bool,
@@ -174,11 +180,16 @@ fn available_cpu_cores() -> usize {
 }
 
 fn config(args: RunArgs) -> Config {
-    const MEMORY_NEEDED: usize = 3 * 1024 * 1024 * 1024; // 3 GiB
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MEMORY_NEEDED: u64 = 3 * GIB;
+    let total = available_memory();
+    let memory = args
+        .memory_budget
+        .map_or(total, |budget| total.min(budget * GIB));
     args.filters
         .into_iter()
         .fold(Config::default(), |acc, filter| acc.with_filter(filter))
-        .with_concurrency(available_memory() as usize / MEMORY_NEEDED)
+        .with_concurrency((memory / MEMORY_NEEDED) as usize)
 }
 
 fn config_in_unshare(args: RunArgs, unshare_info: UnshareInfo) -> ConfigInUnshare {
