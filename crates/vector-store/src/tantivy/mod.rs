@@ -508,6 +508,7 @@ async fn write_session(
         let session = index.session.lock().unwrap();
         session.state == WriteSessionState::Requested || session.mutations.len() >= commit_threshold
     };
+    let full = |index: &Index| index.session.lock().unwrap().mutations.len() >= commit_threshold;
     let threads = indexing_threads();
 
     loop {
@@ -521,8 +522,7 @@ async fn write_session(
             }
             thread = threads.acquire() => thread,
         };
-        let hot = index.session.lock().unwrap().mutations.len() >= commit_threshold;
-        if hot {
+        if full(&index) {
             let wanted =
                 (MAX_INDEXING_THREADS - 1).min(threads.pool.available_permits().div_ceil(2));
             let extra = (1..=wanted)
@@ -577,8 +577,17 @@ async fn write_session(
                 }
             }
             // After a failed commit the writer keeps its documents to commit them again.
-            let gives_way = threads.awaited() && writer.uncommitted_docs() == 0;
-            if !ready(&index) || index.handle.is_closed() || gives_way {
+            let committed = writer.uncommitted_docs() == 0;
+            let threads_awaited = threads.awaited();
+            // A writer with one thread may find its buffer full later, when the build
+            // of its index starts. It ends its turn when threads are free, and the next
+            // writer takes more.
+            let wants_threads =
+                thread.num_permits() == 1 && threads.pool.available_permits() > 0 && full(&index);
+            if !ready(&index)
+                || index.handle.is_closed()
+                || (committed && (threads_awaited || wants_threads))
+            {
                 break;
             }
         }
