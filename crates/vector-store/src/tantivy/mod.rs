@@ -91,6 +91,23 @@ impl IndexingThreads {
         self.pool.acquire().await.unwrap()
     }
 
+    /// Adds threads to the first one of a writer.
+    /// The writer gets half of the free threads, rounded up, but never more than its limit.
+    fn acquire_extra<'a>(&'a self, thread: &mut SemaphorePermit<'a>) {
+        let wanted = (MAX_INDEXING_THREADS - 1).min(self.pool.available_permits().div_ceil(2));
+        let extra = (1..=wanted)
+            .rev()
+            .find_map(|wanted| self.pool.try_acquire_many(wanted as u32).ok());
+        if let Some(extra) = extra {
+            thread.merge(extra);
+        }
+    }
+
+    /// Whether any of the shared threads is held by no writer.
+    fn has_free(&self) -> bool {
+        self.pool.available_permits() > 0
+    }
+
     /// Whether a write session waits for a thread, all of which the writers alive hold.
     fn awaited(&self) -> bool {
         self.waiting.load(Ordering::Relaxed) > 0
@@ -522,15 +539,9 @@ async fn write_session(
             }
             thread = threads.acquire() => thread,
         };
+        // With a full buffer the writer has enough changes waiting to use more threads.
         if full(&index) {
-            let wanted =
-                (MAX_INDEXING_THREADS - 1).min(threads.pool.available_permits().div_ceil(2));
-            let extra = (1..=wanted)
-                .rev()
-                .find_map(|wanted| threads.pool.try_acquire_many(wanted as u32).ok());
-            if let Some(extra) = extra {
-                thread.merge(extra);
-            }
+            threads.acquire_extra(&mut thread);
         }
         let mut writer = match Writer::new(&index.index, thread.num_permits()) {
             Ok(writer) => writer,
@@ -582,8 +593,7 @@ async fn write_session(
             // A writer with one thread may find its buffer full later, when the build
             // of its index starts. It ends its turn when threads are free, and the next
             // writer takes more.
-            let wants_threads =
-                thread.num_permits() == 1 && threads.pool.available_permits() > 0 && full(&index);
+            let wants_threads = thread.num_permits() == 1 && threads.has_free() && full(&index);
             if !ready(&index)
                 || index.handle.is_closed()
                 || (committed && (threads_awaited || wants_threads))
