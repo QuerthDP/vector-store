@@ -79,15 +79,21 @@ impl From<&IndexMetadata> for RoutingGroupKey {
     }
 }
 
-/// The restrictions of a full-text or pattern query, as routing sees them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TextRestrictions {
-    /// The query restricts nothing.
-    None,
-    /// Every restriction is a single-column `==` on one of these columns.
-    Equality(Vec<ColumnName>),
-    /// The query holds a restriction of another kind.
-    Other,
+/// The columns a query restricts, as routing sees them.
+#[derive(Debug, Default)]
+pub(crate) struct RestrictedColumns {
+    /// Columns restricted with a single-column `==`. Only such a restriction
+    /// selects the partition of a local index.
+    pub(crate) equality: Vec<ColumnName>,
+    /// Columns restricted in any other way. Rows have to be filtered by them.
+    pub(crate) other: Vec<ColumnName>,
+}
+
+/// What routing needs to know about a kind of index.
+pub(crate) trait RowFiltering {
+    /// The columns an index filters rows by, or `None` when indexes
+    /// of this kind do not filter rows.
+    fn filtering_columns(&self) -> Option<&[ColumnName]>;
 }
 
 pub(crate) struct IndexEntry<I, D = ()> {
@@ -134,6 +140,24 @@ pub(crate) struct PatternIndexData {
     options: crate::IndexOptionsPattern,
 }
 
+impl RowFiltering for VsIndexData {
+    fn filtering_columns(&self) -> Option<&[ColumnName]> {
+        Some(self.filtering_columns.as_slice())
+    }
+}
+
+impl RowFiltering for FtsIndexData {
+    fn filtering_columns(&self) -> Option<&[ColumnName]> {
+        None
+    }
+}
+
+impl RowFiltering for PatternIndexData {
+    fn filtering_columns(&self) -> Option<&[ColumnName]> {
+        None
+    }
+}
+
 impl<I, D> IndexEntry<I, D> {
     pub(crate) fn index(&self) -> &mpsc::Sender<I> {
         &self.index
@@ -157,6 +181,44 @@ impl<I, D> IndexEntry<I, D> {
 
     pub(crate) fn set_status(&mut self, status: IndexStatus) {
         self.status = status;
+    }
+}
+
+impl<I, D: RowFiltering> IndexEntry<I, D> {
+    /// Computes a routing score for an index given the columns a query restricts.
+    ///
+    /// Returns `None` when the index cannot serve the query at all. This happens
+    /// when a local index's partition key columns are not all restricted with `==`,
+    /// or when rows have to be filtered and the index either does not filter rows
+    /// or does not hold one of the restricted columns.
+    ///
+    /// Returns `Some(NeedsFiltering)` otherwise, indicating how many restricted
+    /// columns the index has to filter rows by.
+    fn score(&self, restricted: &RestrictedColumns) -> Option<NeedsFiltering> {
+        let restricted_count = restricted.equality.len() + restricted.other.len();
+        let uncovered = match &self.partitioning {
+            DbIndexPartitioning::Global => restricted_count,
+            DbIndexPartitioning::Local(pk_columns) => {
+                if !pk_columns
+                    .iter()
+                    .all(|col| restricted.equality.contains(col))
+                {
+                    return None;
+                }
+                restricted_count - pk_columns.len().get()
+            }
+        };
+        if uncovered == 0 {
+            return Some(NeedsFiltering::No);
+        }
+
+        let filtering_columns = self.data.filtering_columns()?;
+        restricted
+            .equality
+            .iter()
+            .chain(restricted.other.iter())
+            .all(|col| filtering_columns.contains(col))
+            .then_some(NeedsFiltering::Yes(uncovered))
     }
 }
 
@@ -205,52 +267,6 @@ impl VsIndexEntry {
     pub(crate) fn options(&self) -> &crate::IndexOptionsVs {
         &self.data.options
     }
-
-    /// Computes a routing score for an index given the query's restriction columns.
-    ///
-    /// Returns `None` when the index cannot serve the query at all. This happens
-    /// when a local index's partition key columns are not all present in the
-    /// equality restrictions, or when any non-partition-key restriction column is
-    /// not in the index's filtering columns.
-    ///
-    /// Returns `Some(NeedsFiltering)` otherwise, indicating how many restriction
-    /// columns still require index-level filtering (via filtering columns).
-    fn score_index(
-        &self,
-        equality_columns: &[ColumnName],
-        range_columns: &[ColumnName],
-    ) -> Option<NeedsFiltering> {
-        if !equality_columns
-            .iter()
-            .chain(range_columns.iter())
-            .all(|col| self.data.filtering_columns.contains(col))
-        {
-            return None;
-        }
-
-        match &self.partitioning {
-            DbIndexPartitioning::Global => {
-                let uncovered = equality_columns.len() + range_columns.len();
-                Some(if uncovered == 0 {
-                    NeedsFiltering::No
-                } else {
-                    NeedsFiltering::Yes(uncovered)
-                })
-            }
-            DbIndexPartitioning::Local(pk_columns) => {
-                if !pk_columns.iter().all(|col| equality_columns.contains(col)) {
-                    return None;
-                }
-                let uncovered =
-                    equality_columns.len() - pk_columns.len().get() + range_columns.len();
-                Some(if uncovered == 0 {
-                    NeedsFiltering::No
-                } else {
-                    NeedsFiltering::Yes(uncovered)
-                })
-            }
-        }
-    }
 }
 
 impl FtsIndexEntry {
@@ -282,20 +298,6 @@ impl FtsIndexEntry {
     pub(crate) fn options(&self) -> &crate::IndexOptionsFts {
         &self.data.options
     }
-
-    /// A global index serves only a query without restrictions. A local one
-    /// serves only a query that restricts exactly its partition key columns,
-    /// each with `==`.
-    fn serves(&self, restrictions: &TextRestrictions) -> bool {
-        match (&self.partitioning, restrictions) {
-            (DbIndexPartitioning::Global, TextRestrictions::None) => true,
-            (DbIndexPartitioning::Local(pk_columns), TextRestrictions::Equality(columns)) => {
-                columns.len() == pk_columns.len().get()
-                    && pk_columns.iter().all(|col| columns.contains(col))
-            }
-            _ => false,
-        }
-    }
 }
 
 impl PatternIndexEntry {
@@ -326,14 +328,6 @@ impl PatternIndexEntry {
 
     pub(crate) fn options(&self) -> &crate::IndexOptionsPattern {
         &self.data.options
-    }
-
-    /// Only a global index serves a query, and only one without restrictions.
-    fn serves(&self, restrictions: &TextRestrictions) -> bool {
-        matches!(
-            (&self.partitioning, restrictions),
-            (DbIndexPartitioning::Global, TextRestrictions::None)
-        )
     }
 }
 
@@ -410,7 +404,7 @@ impl<I, D: std::fmt::Debug> std::fmt::Debug for IndexGroups<I, D> {
     }
 }
 
-impl<I, D> IndexGroups<I, D> {
+impl<I, D: RowFiltering> IndexGroups<I, D> {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
@@ -445,7 +439,8 @@ impl<I, D> IndexGroups<I, D> {
     /// 1. Returns `NotFound` if the requested index key does not exist.
     /// 2. Identifies all candidate indexes within the same routing group
     ///    (i.e., sharing the same keyspace, table, and target column).
-    /// 3. Filters out candidates for which `score` returns `None` (invalid).
+    /// 3. Filters out candidates that cannot serve a query restricting
+    ///    the given columns.
     /// 4. Narrows down the remaining candidates to those that are actively serving.
     /// 5. Picks the candidate with the highest score, breaking ties by
     ///    the newest `IndexVersion`.
@@ -454,12 +449,12 @@ impl<I, D> IndexGroups<I, D> {
     /// When `routing` is `false`, the only candidate considered is the
     /// requested index itself - the query is served by exactly the named
     /// index, or not at all.
-    fn best<'a, S: Ord>(
+    fn best<'a>(
         &'a self,
         key: &'a IndexKey,
+        restricted: &RestrictedColumns,
         routing: bool,
-        score: impl Fn(&IndexEntry<I, D>) -> Option<S>,
-    ) -> BestIndexState<(&'a IndexKey, &'a IndexEntry<I, D>, S)> {
+    ) -> BestIndexState<(&'a IndexKey, &'a IndexEntry<I, D>, NeedsFiltering)> {
         let Some(requested_entry) = self.entries.get(key) else {
             return BestIndexState::NotFound;
         };
@@ -475,7 +470,7 @@ impl<I, D> IndexGroups<I, D> {
             .iter()
             .filter_map(|key| self.entries.get(key).map(|entry| (key, entry)))
             .filter(|(_, entry)| entry.status == IndexStatus::Serving)
-            .filter_map(|(key, entry)| score(entry).map(|score| (key, entry, score)))
+            .filter_map(|(key, entry)| entry.score(restricted).map(|score| (key, entry, score)))
             .max_by(|(_, entry_a, score_a), (_, entry_b, score_b)| {
                 score_a
                     .cmp(score_b)
@@ -601,14 +596,11 @@ impl Indexes {
     pub(crate) fn best_index(
         &self,
         key: &IndexKey,
-        equality_columns: &[ColumnName],
-        range_columns: &[ColumnName],
+        restricted: &RestrictedColumns,
         routing: bool,
     ) -> BestIndexState<BestVsIndex> {
         self.vs
-            .best(key, routing, |entry| {
-                entry.score_index(equality_columns, range_columns)
-            })
+            .best(key, restricted, routing)
             .map(|(key, entry, needs_filtering)| BestVsIndex {
                 key: key.clone(),
                 index: entry.index.clone(),
@@ -622,26 +614,22 @@ impl Indexes {
     pub(crate) fn best_fts_index(
         &self,
         key: &IndexKey,
-        restrictions: &TextRestrictions,
+        restricted: &RestrictedColumns,
         routing: bool,
     ) -> BestIndexState<BestTextIndex<FtsIndex>> {
         self.fts
-            .best(key, routing, |entry| {
-                entry.serves(restrictions).then_some(())
-            })
-            .map(|(key, entry, ())| BestTextIndex::new(key, entry))
+            .best(key, restricted, routing)
+            .map(|(key, entry, _)| BestTextIndex::new(key, entry))
     }
 
     pub(crate) fn best_pattern_index(
         &self,
         key: &IndexKey,
-        restrictions: &TextRestrictions,
+        restricted: &RestrictedColumns,
         routing: bool,
     ) -> BestIndexState<BestTextIndex<PatternIndex>> {
         self.pattern
-            .best(key, routing, |entry| {
-                entry.serves(restrictions).then_some(())
-            })
-            .map(|(key, entry, ())| BestTextIndex::new(key, entry))
+            .best(key, restricted, routing)
+            .map(|(key, entry, _)| BestTextIndex::new(key, entry))
     }
 }

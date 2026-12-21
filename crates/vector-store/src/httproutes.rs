@@ -675,58 +675,36 @@ async fn get_metrics(
     (StatusCode::OK, response_headers, buffer)
 }
 
-fn restriction_columns(
-    filter: &Option<httpapi::PostIndexAnnFilter>,
-) -> (Vec<crate::ColumnName>, Vec<crate::ColumnName>) {
+/// Sorts the columns a query restricts by whether the restriction
+/// can select the partition of a local index.
+fn restriction_columns(filter: &Option<httpapi::PostIndexAnnFilter>) -> indexes::RestrictedColumns {
+    let mut restricted = indexes::RestrictedColumns::default();
     let Some(filter) = filter else {
-        return (Vec::new(), Vec::new());
+        return restricted;
     };
-    let mut equality = Vec::new();
-    let mut range = Vec::new();
     for r in &filter.restrictions {
         match r {
-            httpapi::PostIndexAnnRestriction::Eq { lhs, .. }
-            | httpapi::PostIndexAnnRestriction::In { lhs, .. } => {
-                equality.push(lhs.as_ref().into())
+            httpapi::PostIndexAnnRestriction::Eq { lhs, .. } => {
+                restricted.equality.push(lhs.as_ref().into())
             }
-            httpapi::PostIndexAnnRestriction::Lt { lhs, .. }
+            httpapi::PostIndexAnnRestriction::In { lhs, .. }
+            | httpapi::PostIndexAnnRestriction::Lt { lhs, .. }
             | httpapi::PostIndexAnnRestriction::Lte { lhs, .. }
             | httpapi::PostIndexAnnRestriction::Gt { lhs, .. }
-            | httpapi::PostIndexAnnRestriction::Gte { lhs, .. } => range.push(lhs.as_ref().into()),
-            httpapi::PostIndexAnnRestriction::EqTuple { lhs, .. }
-            | httpapi::PostIndexAnnRestriction::InTuple { lhs, .. } => {
-                equality.extend(lhs.iter().map(|name| name.as_ref().into()))
+            | httpapi::PostIndexAnnRestriction::Gte { lhs, .. } => {
+                restricted.other.push(lhs.as_ref().into())
             }
-            httpapi::PostIndexAnnRestriction::LtTuple { lhs, .. }
+            httpapi::PostIndexAnnRestriction::EqTuple { lhs, .. }
+            | httpapi::PostIndexAnnRestriction::InTuple { lhs, .. }
+            | httpapi::PostIndexAnnRestriction::LtTuple { lhs, .. }
             | httpapi::PostIndexAnnRestriction::LteTuple { lhs, .. }
             | httpapi::PostIndexAnnRestriction::GtTuple { lhs, .. }
-            | httpapi::PostIndexAnnRestriction::GteTuple { lhs, .. } => {
-                range.extend(lhs.iter().map(|name| name.as_ref().into()))
-            }
+            | httpapi::PostIndexAnnRestriction::GteTuple { lhs, .. } => restricted
+                .other
+                .extend(lhs.iter().map(|name| name.as_ref().into())),
         }
     }
-    (equality, range)
-}
-
-fn text_restrictions(filter: &Option<httpapi::PostIndexAnnFilter>) -> indexes::TextRestrictions {
-    let restrictions = filter
-        .as_ref()
-        .map(|filter| filter.restrictions.as_slice())
-        .unwrap_or_default();
-    if restrictions.is_empty() {
-        return indexes::TextRestrictions::None;
-    }
-    restrictions
-        .iter()
-        .map(|restriction| match restriction {
-            httpapi::PostIndexAnnRestriction::Eq { lhs, .. } => Some(lhs.as_ref().into()),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-        .map_or(
-            indexes::TextRestrictions::Other,
-            indexes::TextRestrictions::Equality,
-        )
+    restricted
 }
 
 impl From<distance::DistanceValue> for httpapi::Distance {
@@ -820,12 +798,11 @@ async fn post_index_ann(
             .start_timer();
 
         let index_key = IndexKey::new(&keyspace, &index_name);
-        let (equality_cols, range_cols) = restriction_columns(&request.filter);
+        let restricted = restriction_columns(&request.filter);
         let allow_filtering = request.filter.as_ref().is_some_and(|f| f.allow_filtering);
         let best_index_state = state.indexes.read().unwrap().best_index(
             &index_key,
-            &equality_cols,
-            &range_cols,
+            &restricted,
             request.routing,
         );
         let (routed_key, index, primary_key_columns, filtering_columns, table_columns) =
@@ -1187,7 +1164,7 @@ async fn post_index_bm25(
 
     let best_index_state = state.indexes.read().unwrap().best_fts_index(
         &index_key,
-        &text_restrictions(&request.filter),
+        &restriction_columns(&request.filter),
         request.routing,
     );
     let indexes::BestTextIndex {
@@ -1439,8 +1416,9 @@ The pattern rules are the same as the LIKE operator in ScyllaDB: '%' and '_' are
 '\\' is the escape character, and matching is case-sensitive unless the index was created \
 with 'case_sensitive' set to false. \
 The maximum number of results is controlled by the optional 'limit' parameter in the payload. \
-By default the query is answered by the newest pattern index on the same column. \
-A pattern index does not serve a query with restrictions. \
+By default the query is answered by the newest pattern index on the same column that can serve it: \
+a global index for a query without restrictions, a local index for a query that restricts exactly \
+its partition key columns with '=='. \
 If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
     params(
         ("keyspace" = httpapi::KeyspaceName, Path, description = "The name of the ScyllaDB keyspace containing the index."),
@@ -1455,7 +1433,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 400,
-            description = "Bad request. Possible causes: malformed input, missing required fields, or a query with restrictions.",
+            description = "Bad request. Possible causes: malformed input, missing required fields, or restrictions that no pattern index on the column can serve.",
             content_type = "application/json",
             body = ErrorMessage
         ),
@@ -1511,7 +1489,7 @@ async fn post_index_like(
 
     let best_index_state = state.indexes.read().unwrap().best_pattern_index(
         &index_key,
-        &text_restrictions(&request.filter),
+        &restriction_columns(&request.filter),
         request.routing,
     );
     let indexes::BestTextIndex {

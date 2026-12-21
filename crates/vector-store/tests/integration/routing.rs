@@ -813,6 +813,75 @@ async fn ann_routes_to_local_index_when_pk_restrictions_match() {
 }
 
 #[rstest]
+#[case::in_on_partition_key(PostIndexAnnRestriction::In { lhs: "pk".into(), rhs: vec![1.into()] })]
+#[case::tuple_on_partition_key(PostIndexAnnRestriction::EqTuple { lhs: vec!["pk".into()], rhs: vec![1.into()] })]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
+async fn ann_routes_to_global_index_when_pk_is_not_restricted_with_eq(
+    #[case] restriction: PostIndexAnnRestriction,
+) {
+    crate::enable_tracing();
+    let (client, db, _keep) = setup().await;
+
+    add_table(
+        &db,
+        ["pk".into(), "ck".into()],
+        1,
+        [
+            ("pk".into(), NativeType::Int),
+            ("ck".into(), NativeType::Int),
+        ],
+        ["embedding".into()],
+    );
+
+    let local_index = make_vs_index(
+        "local_idx",
+        &["pk", "ck"],
+        1,
+        "embedding",
+        DbIndexPartitioning::Local(NonemptyArc::new(["pk"]).unwrap()),
+        &[],
+        ordered_timeuuid(2),
+    );
+    db.add_index(Index::new(local_index.clone()).with_range_scan(
+        Token::new(TOKEN_MIN),
+        common::single_row_range_scan([CqlValue::Int(1), CqlValue::Int(1)]),
+    ))
+    .unwrap();
+    wait_for_serving(&client, &local_index).await;
+
+    let global_index = make_vs_index(
+        "global_idx",
+        &["pk", "ck"],
+        1,
+        "embedding",
+        DbIndexPartitioning::Global,
+        &[],
+        ordered_timeuuid(1),
+    );
+    db.add_index(Index::new(global_index.clone()).with_range_scan(
+        Token::new(TOKEN_MIN),
+        common::single_row_range_scan([CqlValue::Int(1), CqlValue::Int(1)]),
+    ))
+    .unwrap();
+    wait_for_serving(&client, &global_index).await;
+
+    let filter = PostIndexAnnFilter {
+        restrictions: vec![restriction],
+        allow_filtering: true,
+    };
+
+    let response = assert_ann_served_by(
+        &client,
+        &global_index,
+        post_ann_with_filter(&client, &local_index, filter),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
 #[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
@@ -1032,19 +1101,13 @@ async fn setup_oldest_and_replacement_text(
 }
 
 /// The global index is the newer one.
-async fn setup_global_and_local_fts() -> (HttpClient, impl Sized, IndexMetadata, IndexMetadata) {
+async fn setup_global_and_local_text(
+    kind: IndexKind,
+) -> (HttpClient, impl Sized, IndexMetadata, IndexMetadata) {
     let (client, db, keep) = setup().await;
     add_text_table(&db);
-    let local = add_text_index(&client, &db, "local", local_by_pk(), 1, fts_kind()).await;
-    let global = add_text_index(
-        &client,
-        &db,
-        "global",
-        DbIndexPartitioning::Global,
-        2,
-        fts_kind(),
-    )
-    .await;
+    let local = add_text_index(&client, &db, "local", local_by_pk(), 1, kind.clone()).await;
+    let global = add_text_index(&client, &db, "global", DbIndexPartitioning::Global, 2, kind).await;
     (client, (db, keep), global, local)
 }
 
@@ -1122,7 +1185,7 @@ async fn bm25_is_not_routed_to_newer_pattern_index_on_same_column() {
 #[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn bm25_without_restrictions_routes_to_global_index() {
     crate::enable_tracing();
-    let (client, _keep, global, local) = setup_global_and_local_fts().await;
+    let (client, _keep, global, local) = setup_global_and_local_text(fts_kind()).await;
 
     let response = assert_served_by(
         &client,
@@ -1141,7 +1204,7 @@ async fn bm25_without_restrictions_routes_to_global_index() {
 #[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn bm25_with_empty_filter_routes_to_global_index() {
     crate::enable_tracing();
-    let (client, _keep, global, local) = setup_global_and_local_fts().await;
+    let (client, _keep, global, local) = setup_global_and_local_text(fts_kind()).await;
 
     let empty_filter = Some(PostIndexAnnFilter {
         restrictions: vec![],
@@ -1164,7 +1227,7 @@ async fn bm25_with_empty_filter_routes_to_global_index() {
 #[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn bm25_with_partition_key_routes_to_local_index() {
     crate::enable_tracing();
-    let (client, _keep, global, local) = setup_global_and_local_fts().await;
+    let (client, _keep, global, local) = setup_global_and_local_text(fts_kind()).await;
 
     assert_served_by(
         &client,
@@ -1189,7 +1252,7 @@ async fn bm25_with_restrictions_no_index_serves_is_rejected(
     #[case] allow_filtering: bool,
 ) {
     crate::enable_tracing();
-    let (client, _keep, global, _local) = setup_global_and_local_fts().await;
+    let (client, _keep, global, _local) = setup_global_and_local_text(fts_kind()).await;
 
     let filter = Some(PostIndexAnnFilter {
         restrictions,
@@ -1204,7 +1267,7 @@ async fn bm25_with_restrictions_no_index_serves_is_rejected(
 #[tokio::test]
 async fn bm25_with_routing_disabled_is_rejected_by_index_not_serving_restrictions() {
     crate::enable_tracing();
-    let (client, _keep, global, local) = setup_global_and_local_fts().await;
+    let (client, _keep, global, local) = setup_global_and_local_text(fts_kind()).await;
 
     let response = post_bm25(&client, &global, filter(vec![eq("pk", 1)]), false).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -1286,6 +1349,24 @@ async fn like_is_not_routed_to_newer_fts_index_on_same_column() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Only the routing is checked: a local pattern index cannot be searched yet.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
+async fn like_with_partition_key_routes_to_local_index() {
+    crate::enable_tracing();
+    let (client, _keep, global, local) = setup_global_and_local_text(pattern_kind()).await;
+
+    assert_served_by(
+        &client,
+        "like",
+        &local,
+        post_like(&client, &global, filter(vec![eq("pk", 1)]), true),
+    )
+    .await;
 }
 
 #[rstest]

@@ -535,7 +535,7 @@ pub struct PostIndexHighlightResponse {
 pub struct PostIndexLikeRequest {
     /// The text pattern to search for.
     pub pattern: String,
-    /// Restrictions of the query. A pattern index answers only a query without restrictions.
+    /// Restrictions of the query. A local index answers only a query that restricts each of its partition key columns with `==` and nothing else. A global index answers only a query without restrictions.
     pub filter: Option<PostIndexAnnFilter>,
     #[serde(default)]
     pub limit: Limit,
